@@ -3,7 +3,6 @@ name: Build dylib
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
 
 permissions:
   contents: read
@@ -14,60 +13,86 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - name: Baixar código
+      - name: Baixar arquivos
         uses: actions/checkout@v4
 
-      - name: Extrair ZIP corrigido
-        id: project
+      - name: Extrair projeto
         shell: bash
         run: |
           set -euo pipefail
 
           if [[ ! -f FFCheat-IPA.zip ]]; then
-            echo "::error::Coloque FFCheat-IPA.zip na raiz do repositório."
+            echo "::error::Envie o ZIP corrigido com o nome FFCheat-IPA.zip para a raiz do repositório."
             exit 1
           fi
 
-          dest="$(mktemp -d "$RUNNER_TEMP/ffcheat.XXXXXX")"
-          unzip -q FFCheat-IPA.zip -d "$dest"
-          src="$dest/ff-cheat-ipa"
+          project_dir="$(mktemp -d "$RUNNER_TEMP/ffcheat.XXXXXX")"
+          unzip -q FFCheat-IPA.zip -d "$project_dir"
 
+          src="$project_dir/ff-cheat-ipa"
           if [[ ! -f "$src/build_dylib.sh" ]]; then
-            echo "::error::build_dylib.sh não encontrado dentro do ZIP."
+            echo "::error::O ZIP não contém ff-cheat-ipa/build_dylib.sh."
             exit 1
           fi
 
-          if ! grep -q -- '-framework CoreGraphics' "$src/build_dylib.sh"; then
-            echo "::error::Este ZIP ainda não contém a correção do CoreGraphics."
-            exit 1
-          fi
+          echo "PROJECT_DIR=$src" >> "$GITHUB_ENV"
 
-          echo "src=$src" >> "$GITHUB_OUTPUT"
-
-      - name: Verificar Xcode
+      - name: Compilar com CoreGraphics
         shell: bash
         run: |
           set -euo pipefail
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
+          cd "$PROJECT_DIR"
 
-      - name: Compilar dylib arm64
-        shell: bash
-        working-directory: ${{ steps.project.outputs.src }}
-        env:
-          OUTPUT_DIR: ${{ runner.temp }}/ffcheat-artifacts
-        run: |
-          set -euo pipefail
-          mkdir -p "$OUTPUT_DIR"
-          bash build_dylib.sh "$OUTPUT_DIR/FFCheat.dylib"
-          test -s "$OUTPUT_DIR/FFCheat.dylib"
-          xcrun lipo -verify_arch arm64 "$OUTPUT_DIR/FFCheat.dylib"
-          file "$OUTPUT_DIR/FFCheat.dylib"
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          obj_dir="$(mktemp -d "$RUNNER_TEMP/ffobjects.XXXXXX")"
+          out_dir="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$out_dir"
 
-      - name: Disponibilizar download
+          flags=(
+            -arch arm64
+            -isysroot "$sdk"
+            -miphoneos-version-min=14.0
+            -fobjc-arc
+            -O2
+            -ITweak
+          )
+
+          for name in Aimbot ESP FFCheat; do
+            xcrun --sdk iphoneos clang++ \
+              "${flags[@]}" \
+              -std=c++11 \
+              -c "Tweak/$name.mm" \
+              -o "$obj_dir/$name.o"
+          done
+
+          xcrun --sdk iphoneos clang \
+            "${flags[@]}" \
+            -c Tweak/Tweak.m \
+            -o "$obj_dir/Tweak.o"
+
+          xcrun --sdk iphoneos clang++ \
+            "${flags[@]}" \
+            -dynamiclib \
+            -install_name "@executable_path/FFCheat.dylib" \
+            "$obj_dir/Aimbot.o" \
+            "$obj_dir/ESP.o" \
+            "$obj_dir/FFCheat.o" \
+            "$obj_dir/Tweak.o" \
+            -framework UIKit \
+            -framework Foundation \
+            -framework QuartzCore \
+            -framework CoreGraphics \
+            -framework Security \
+            -o "$out_dir/FFCheat.dylib"
+
+          codesign --force --sign - "$out_dir/FFCheat.dylib"
+          xcrun lipo -verify_arch arm64 "$out_dir/FFCheat.dylib"
+          file "$out_dir/FFCheat.dylib"
+
+      - name: Publicar arquivo para download
         uses: actions/upload-artifact@v4
         with:
           name: FFCheat-dylib-arm64
-          path: ${{ runner.temp }}/ffcheat-artifacts/FFCheat.dylib
+          path: dist/FFCheat.dylib
           if-no-files-found: error
           retention-days: 7
